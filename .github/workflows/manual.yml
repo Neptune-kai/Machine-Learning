@@ -2,8 +2,16 @@ name: Run Alpaca ML Trading Bot
 
 on:
   schedule:
+    # Fast intraday inference & feedback loop every 30 mins during US market hours (Mon-Fri)
     - cron: '*/30 14-20 * * 1-5'
+    # Nightly deep walk-forward retraining after US market close (22:00 UTC = 4:00 PM CST)
+    - cron: '0 22 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_retrain:
+        description: 'Force full 60-day walk-forward retraining'
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -34,12 +42,19 @@ jobs:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           ALPACA_BASE_URL: ${{ secrets.ALPACA_BASE_URL }}
-        run: python paca.py
+        run: |
+          if [ "${{ github.event.schedule }}" = "0 22 * * 1-5" ] || [ "${{ github.event.inputs.force_retrain }}" = "true" ]; then
+            python paca.py --train
+          else
+            python paca.py
+          fi
 
-      - name: Save learned model and leaderboard
+      - name: Save learned models, leaderboard, and trade memory
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add -f algo_leaderboard.json meta_ensemble.joblib
+          git add -f algo_leaderboard.json meta_ensemble.joblib trade_history.json shadow_trades.json 2>/dev/null || true
+          git diff --staged --quiet || git commit -m "Update evolving meta-ensemble, leaderboard, and trade memory"
+          git push
           git diff --staged --quiet || git commit -m "Update 20-algo leaderboard and meta-ensemble"
           git push
