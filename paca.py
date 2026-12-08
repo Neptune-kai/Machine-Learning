@@ -1,41 +1,77 @@
+#!/usr/bin/env python3
+"""
+paca.py - genetic-algorithm trading bot for Alpaca (paper-first).
+
+WHAT EVOLVES
+  Each genome (individual) is 25 numbers:
+    * 20 signal weights in [-1, 1]  (one per algo; negative = contrarian)
+    * entry_thr   : minimum blended score to enter
+    * stop        : stop-loss fraction
+    * take_profit : take-profit fraction
+    * horizon     : max bars to hold (5-min bars, forced flat at session end)
+    * choppy_pen  : extra threshold added when the symbol is in a CHOPPY regime
+
+HOW IT TRAINS (no leakage)
+  Sessions are split by DATE into four consecutive segments:
+    ML    (25%) : fits the 4 sklearn base models (their signals are only ever
+                  used on LATER data, so they are genuinely out-of-sample)
+    TRAIN (40%) : the GA evolves on this. Fitness = mean fold Sharpe - 0.5*std
+                  across 3 time folds (rewards stability), minus a sparsity
+                  penalty, with a hard penalty for too few trades.
+    VAL   (17.5%): picks the champion across generations + early stopping
+    TEST  (17.5%): touched once at the end, plus a "random genome" baseline
+  Backtest rules: signal at bar close -> enter next bar OPEN, intrabar
+  stop/take-profit (stop wins ties), costs both sides, no overnight holds,
+  one position per symbol, at most `max_positions` trades counted per day.
+
+USAGE
+  python paca.py train                      # fetch data, evolve, save champion
+  python paca.py train --warm-start         # seed from previous champion
+  python paca.py train --synthetic          # smoke test, no API keys needed
+  python paca.py status                     # show champion + metrics
+  python paca.py trade --once               # one live pass (paper)
+  python paca.py trade                      # loop every 5 minutes
+  Retrain nightly after the close (cron) with:  train --warm-start
+"""
 import os
 import sys
 import json
-import joblib
+import time
+import argparse
 import warnings
+from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta, timezone
-from dotenv import load_dotenv
-
-from sklearn.linear_model import Ridge
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.neural_network import MLPRegressor
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
-
-from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest
-from alpaca.trading.enums import OrderSide, TimeInForce
-from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest
-from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+import joblib
 
 warnings.filterwarnings("ignore")
-load_dotenv()
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+try:
+    from numba import njit
+except ImportError:  # pure-python fallback is slower but identical
+    njit = None
+
+# --------------------------------------------------------------------------
+# Config / constants
+# --------------------------------------------------------------------------
 API_KEY = os.getenv("ALPACA_API_KEY")
 SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 BASE_URL = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
 IS_PAPER = "paper" in BASE_URL.lower()
 
-trading_client = TradingClient(API_KEY, SECRET_KEY, paper=IS_PAPER)
-data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
-
-MODEL_PATH = "meta_ensemble.joblib"
-LEADERBOARD_PATH = "algo_leaderboard.json"
-TRADE_HISTORY_PATH = "trade_history.json"
-SHADOW_TRADES_PATH = "shadow_trades.json"
+CHAMPION_PATH = "ga_champion.json"
+ML_PATH = "ga_ml_models.joblib"
+HISTORY_PATH = "ga_history.csv"
+LIVE_STATE_PATH = "ga_live_trades.json"
+LIVE_CLOSED_PATH = "ga_live_closed.json"
 
 WATCHLIST = [
     "SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMD", "META", "AMZN", "GOOGL", "TSLA",
@@ -43,20 +79,72 @@ WATCHLIST = [
     "NET", "CRWD", "ZS", "PANW", "DDOG", "UBER", "ABNB", "SHOP", "SQ", "PYPL",
     "COIN", "HOOD", "SOFI", "MARA", "RIOT", "CLSK", "JPM", "BAC", "GS", "MS",
     "XOM", "CVX", "OXY", "DIS", "NKE", "SBUX", "MCD", "WMT", "COST", "TGT",
-    "BA", "CAT", "GE", "F", "GM", "RIVN", "LCID", "NIO", "JOBY", "ACHR", "CCL", "NCLH"
+    "BA", "CAT", "GE", "F", "GM", "RIVN", "LCID", "NIO", "JOBY", "ACHR", "CCL", "NCLH",
 ]
 
-ALGO_NAMES = [
+TECH_ALGOS = [
     "algo_01_sma_cross", "algo_02_bollinger_rev", "algo_03_vwap_reversion",
     "algo_04_atr_breakout", "algo_05_donchian_channel", "algo_06_bb_breakout",
     "algo_07_stoch_osc", "algo_08_rsi_momentum", "algo_09_ema_cross",
     "algo_10_ema_ribbon", "algo_11_macd_surge", "algo_12_volume_climax",
     "algo_13_obv_trend", "algo_14_keltner_squeeze", "algo_15_williams_r",
-    "algo_16_gap_fade", "algo_17_ridge_ml", "algo_18_random_forest_ml",
-    "algo_19_grad_boost_ml", "algo_20_neural_net_ml"
+    "algo_16_gap_fade",
 ]
+ML_KEYS = ["ridge", "rf", "gb", "mlp"]
+ML_ALGOS = ["algo_17_ridge_ml", "algo_18_random_forest_ml",
+            "algo_19_grad_boost_ml", "algo_20_neural_net_ml"]
+ALGO_NAMES = TECH_ALGOS + ML_ALGOS
+N_W = len(ALGO_NAMES)  # 20
+
+PARAM_BOUNDS = {
+    "entry_thr": (0.02, 0.60),
+    "stop": (0.003, 0.03),
+    "take_profit": (0.004, 0.06),
+    "horizon": (3, 24),
+    "choppy_pen": (0.0, 0.40),
+}
+PARAM_NAMES = list(PARAM_BOUNDS.keys())
+LO = np.array([-1.0] * N_W + [PARAM_BOUNDS[k][0] for k in PARAM_NAMES], dtype=np.float64)
+HI = np.array([1.0] * N_W + [PARAM_BOUNDS[k][1] for k in PARAM_NAMES], dtype=np.float64)
+GENOME_LEN = N_W + len(PARAM_NAMES)
+
+BAR_MIN = 5
+BIG = 10_000_000  # per-symbol offset so positions never collide across symbols
 
 
+@dataclass
+class Cfg:
+    pop: int = 120
+    gens: int = 60
+    elite: int = 3
+    tourn: int = 3
+    p_cross: float = 0.9
+    p_mut: float = 0.12
+    immigrants: float = 0.08
+    patience: int = 15
+    cost_bps: float = 6.0       # per side
+    max_positions: int = 10
+    min_bod: int = 6            # no entries in first 6 bars of a session
+    hmax: int = 24
+    sparsity_pen: float = 0.02  # per active weight
+    seed: int = 42
+    days: int = 120
+    n_symbols: int = 40
+    use_ml: bool = True
+
+
+def decode(g):
+    g = np.asarray(g, dtype=np.float64)
+    d = {"weights": g[:N_W].copy()}
+    for i, k in enumerate(PARAM_NAMES):
+        d[k] = float(g[N_W + i])
+    d["horizon"] = int(round(d["horizon"]))
+    return d
+
+
+# --------------------------------------------------------------------------
+# JSON helpers
+# --------------------------------------------------------------------------
 def load_json(path, default):
     if os.path.exists(path):
         try:
@@ -69,40 +157,115 @@ def load_json(path, default):
 
 def save_json(path, data):
     with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, default=float)
 
 
-def fetch_historical_bars(symbols, days_back=60):
+def retry(fn, tries=4, base=1.5, label="API call"):
+    """Retry READ calls on transient network errors (never use for order submission)."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            if i == tries - 1:
+                raise
+            wait = base * (2 ** i)
+            print(f"  {label} failed ({type(e).__name__}); retry {i + 1}/{tries - 1} in {wait:.1f}s")
+            time.sleep(wait)
+
+
+# --------------------------------------------------------------------------
+# Data
+# --------------------------------------------------------------------------
+def prep_bars(df):
+    """Normalise columns, keep regular session only, add ET date."""
+    if df is None or len(df) == 0:
+        return pd.DataFrame()
+    df = df.copy()
+    ts = pd.to_datetime(df["timestamp"], utc=True).dt.tz_convert("America/New_York")
+    mins = ts.dt.hour * 60 + ts.dt.minute
+    keep = (mins >= 570) & (mins < 960)
+    df = df.loc[keep].copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["date"] = ts.loc[keep].dt.date.values
+    return df.sort_values(["symbol", "timestamp"]).reset_index(drop=True)
+
+
+def synthetic_bars(symbols, days_back, seed=0):
+    """Random-walk bars (weak momentum) just to exercise the pipeline."""
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=max(30, int(days_back * 5 / 7)))
+    rows = []
+    for sym in symbols:
+        price = 100 * rng.uniform(0.5, 3.0)
+        for d in days:
+            idx = pd.date_range(d.strftime("%Y-%m-%d") + " 09:30", periods=78, freq="5min", tz="America/New_York")
+            r = rng.normal(0, 0.0015, 78)
+            r[1:] += 0.05 * r[:-1]
+            close = price * np.exp(np.cumsum(r))
+            open_ = np.r_[price, close[:-1]]
+            high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.0005, 78)))
+            low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.0005, 78)))
+            vol = rng.lognormal(10, 0.6, 78)
+            price = close[-1]
+            rows.append(pd.DataFrame({
+                "timestamp": idx.tz_convert("UTC"), "symbol": sym, "open": open_,
+                "high": high, "low": low, "close": close, "volume": vol}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def fetch_bars(symbols, days_back, refresh=False, synthetic=False, use_cache=True):
+    if synthetic:
+        return prep_bars(synthetic_bars(symbols, days_back))
+    cache = f"ga_bars_cache_{days_back}d_{len(symbols)}s.pkl"
+    if use_cache and not refresh and os.path.exists(cache):
+        if time.time() - os.path.getmtime(cache) < 12 * 3600:
+            print(f"Using cached bars ({cache}); pass --refresh-data to refetch.")
+            return pd.read_pickle(cache)
+
+    from alpaca.data.historical import StockHistoricalDataClient
+    from alpaca.data.requests import StockBarsRequest
+    from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+    from alpaca.data.enums import DataFeed
+
+    client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days_back)
-    req = StockBarsRequest(
-        symbol_or_symbols=symbols,
-        timeframe=TimeFrame(5, TimeFrameUnit.Minute),
-        start=start,
-        end=end,
-        feed="iex"
-    )
-    bars = data_client.get_stock_bars(req).df
-    return bars.reset_index() if not bars.empty else pd.DataFrame()
+    frames = []
+    for i in range(0, len(symbols), 15):
+        chunk = symbols[i:i + 15]
+        req = StockBarsRequest(symbol_or_symbols=chunk,
+                               timeframe=TimeFrame(BAR_MIN, TimeFrameUnit.Minute),
+                               start=start, end=end, feed=DataFeed.IEX)
+        b = retry(lambda: client.get_stock_bars(req).df, label="bars request")
+        if not b.empty:
+            frames.append(b.reset_index())
+        print(f"  fetched {min(i + 15, len(symbols))}/{len(symbols)} symbols")
+    if not frames:
+        return pd.DataFrame()
+    df = prep_bars(pd.concat(frames, ignore_index=True))
+    if use_cache:
+        df.to_pickle(cache)
+    return df
 
 
-def compute_features_and_signals(df, base_models=None):
-    df = df.sort_values("timestamp").copy()
-    c = df["close"]
-    h = df["high"]
-    l = df["low"]
-    v = df["volume"]
+# --------------------------------------------------------------------------
+# Features & signals (per symbol, all causal; targets stay inside the session)
+# --------------------------------------------------------------------------
+def compute_symbol_frame(g):
+    g = g.sort_values("timestamp").reset_index(drop=True)
+    c, h, l, v = g["close"], g["high"], g["low"], g["volume"]
+    bod = g.groupby("date").cumcount().values
+    cnt = g.groupby("date")["close"].transform("size").values
+    remaining = cnt - bod - 1
+    first = pd.Series(bod == 0)
 
-    ret_1 = c.pct_change(1).fillna(0)
+    ret_1 = c.pct_change(1).fillna(0).where(~first, 0.0)
     ret_3 = c.pct_change(3).fillna(0)
     ret_12 = c.pct_change(12).fillna(0)
     vol_ratio = (v / (v.rolling(20).mean() + 1e-9)).fillna(1.0)
 
-    sma_10 = c.rolling(10).mean()
-    sma_30 = c.rolling(30).mean()
-    ema_9 = c.ewm(span=9).mean()
-    ema_21 = c.ewm(span=21).mean()
-    ema_50 = c.ewm(span=50).mean()
+    sma_10, sma_30 = c.rolling(10).mean(), c.rolling(30).mean()
+    ema_9, ema_21, ema_50 = c.ewm(span=9).mean(), c.ewm(span=21).mean(), c.ewm(span=50).mean()
 
     delta = c.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
@@ -117,344 +280,616 @@ def compute_features_and_signals(df, base_models=None):
 
     macd = c.ewm(span=12).mean() - c.ewm(span=26).mean()
     macd_sig = macd.ewm(span=9).mean()
-
-    low_14 = l.rolling(14).min()
-    high_14 = h.rolling(14).max()
+    low_14, high_14 = l.rolling(14).min(), h.rolling(14).max()
     stoch = (c - low_14) / (high_14 - low_14 + 1e-9)
     will_r = (high_14 - c) / (high_14 - low_14 + 1e-9)
     obv_slope = (np.sign(c.diff()).fillna(0) * v).rolling(10).mean() / (v.rolling(20).mean() + 1e-9)
 
     X_ml = pd.DataFrame({
-        "ret_1": ret_1, "ret_3": ret_3, "ret_12": ret_12,
-        "vol_ratio": vol_ratio, "rsi": (rsi - 50) / 50,
-        "bb_z": bb_z, "atr_pct": atr / (c + 1e-9),
-        "macd_diff": (macd - macd_sig) / (atr + 1e-9)
+        "ret_1": ret_1, "ret_3": ret_3, "ret_12": ret_12, "vol_ratio": vol_ratio,
+        "rsi": (rsi - 50) / 50, "bb_z": bb_z, "atr_pct": atr / (c + 1e-9),
+        "macd_diff": (macd - macd_sig) / (atr + 1e-9),
     }).replace([np.inf, -np.inf], 0).fillna(0)
 
-    signals = pd.DataFrame(index=df.index)
-    signals["algo_01_sma_cross"] = np.tanh((sma_10 - sma_30) / atr)
-    signals["algo_02_bollinger_rev"] = np.tanh(-bb_z * 0.8)
-    signals["algo_03_vwap_reversion"] = np.tanh((vwap - c) / atr)
-    signals["algo_04_atr_breakout"] = np.where(ret_1 > (atr / c), 1.0, np.where(ret_1 < -(atr / c), -1.0, 0.0))
-    signals["algo_05_donchian_channel"] = np.tanh((c - (high_14 + low_14) / 2) / atr)
-    signals["algo_06_bb_breakout"] = np.where(bb_z > 1.5, 1.0, np.where(bb_z < -1.5, -1.0, 0.0))
-    signals["algo_07_stoch_osc"] = np.tanh((0.5 - stoch) * 2.0)
-    signals["algo_08_rsi_momentum"] = np.tanh((rsi - 50) / 20.0)
-    signals["algo_09_ema_cross"] = np.tanh((ema_9 - ema_21) / atr)
-    signals["algo_10_ema_ribbon"] = np.tanh(((ema_9 - ema_21) + (ema_21 - ema_50)) / (2 * atr))
-    signals["algo_11_macd_surge"] = np.tanh((macd - macd_sig) / atr)
-    signals["algo_12_volume_climax"] = np.tanh(np.sign(ret_1) * np.maximum(0, vol_ratio - 1.5))
-    signals["algo_13_obv_trend"] = np.tanh(obv_slope)
-    signals["algo_14_keltner_squeeze"] = np.tanh((c - ema_21) / (1.5 * atr))
-    signals["algo_15_williams_r"] = np.tanh((will_r - 0.5) * 2.0)
-    signals["algo_16_gap_fade"] = np.tanh(-ret_3 * 25.0)
+    atr_pct = atr / c
+    sig = {
+        "algo_01_sma_cross": np.tanh((sma_10 - sma_30) / atr),
+        "algo_02_bollinger_rev": np.tanh(-bb_z * 0.8),
+        "algo_03_vwap_reversion": np.tanh((vwap - c) / atr),
+        "algo_04_atr_breakout": pd.Series(np.where(ret_1 > atr_pct, 1.0, np.where(ret_1 < -atr_pct, -1.0, 0.0))),
+        "algo_05_donchian_channel": np.tanh((c - (high_14 + low_14) / 2) / atr),
+        "algo_06_bb_breakout": pd.Series(np.where(bb_z > 1.5, 1.0, np.where(bb_z < -1.5, -1.0, 0.0))),
+        "algo_07_stoch_osc": np.tanh((0.5 - stoch) * 2.0),
+        "algo_08_rsi_momentum": np.tanh((rsi - 50) / 20.0),
+        "algo_09_ema_cross": np.tanh((ema_9 - ema_21) / atr),
+        "algo_10_ema_ribbon": np.tanh(((ema_9 - ema_21) + (ema_21 - ema_50)) / (2 * atr)),
+        "algo_11_macd_surge": np.tanh((macd - macd_sig) / atr),
+        "algo_12_volume_climax": np.tanh(np.sign(ret_1) * np.maximum(0, vol_ratio - 1.5)),
+        "algo_13_obv_trend": np.tanh(obv_slope),
+        "algo_14_keltner_squeeze": np.tanh((c - ema_21) / (1.5 * atr)),
+        "algo_15_williams_r": np.tanh((will_r - 0.5) * 2.0),
+        "algo_16_gap_fade": np.tanh(-ret_3 * 25.0),
+    }
+    tech = pd.DataFrame(sig)[TECH_ALGOS].replace([np.inf, -np.inf], 0).fillna(0).clip(-1, 1)
 
-    if base_models is not None:
-        signals["algo_17_ridge_ml"] = np.tanh(base_models["ridge"].predict(X_ml) * 200)
-        signals["algo_18_random_forest_ml"] = np.tanh(base_models["rf"].predict(X_ml) * 200)
-        signals["algo_19_grad_boost_ml"] = np.tanh(base_models["gb"].predict(X_ml) * 200)
-        signals["algo_20_neural_net_ml"] = np.tanh(base_models["mlp"].predict(X_ml) * 200)
-    else:
-        for m in ALGO_NAMES[16:]:
-            signals[m] = 0.0
+    choppy = ((ema_9 - ema_50).abs() / atr <= 1.2).values
+    fwd = g.groupby("date")["close"].shift(-6)
+    target = ((fwd - c) / (c + 1e-9)).values  # NaN when it would cross the close
 
-    # Regime classification per bar: trend strength vs noise
-    trend_strength = (ema_9 - ema_50).abs() / atr
-    regime = np.where(trend_strength > 1.2, "TRENDING", "CHOPPY")
-
-    target_fwd = (c.shift(-6) - c) / (c + 1e-9)
-    return X_ml, signals[ALGO_NAMES], target_fwd, regime
-
-
-def detect_market_regime(bars_df):
-    spy = bars_df[bars_df["symbol"] == "SPY"].sort_values("timestamp")
-    if len(spy) < 30:
-        return "CHOPPY"
-    c = spy["close"]
-    h, l = spy["high"], spy["low"]
-    tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(14).mean().iloc[-1] + 1e-9
-    ema_9 = c.ewm(span=9).mean().iloc[-1]
-    ema_50 = c.ewm(span=50).mean().iloc[-1]
-    trend_ratio = abs(ema_9 - ema_50) / atr
-    return "TRENDING" if trend_ratio > 1.2 else "CHOPPY"
-
-
-def update_learning_memory(latest_prices):
-    """Step 1 & 5: Score closed trades and matured shadow trades to evolve live EMA multipliers."""
-    leaderboard = load_json(LEADERBOARD_PATH, {"live_ema_multipliers": {a: 1.0 for a in ALGO_NAMES}})
-    multipliers = leaderboard.get("live_ema_multipliers", {a: 1.0 for a in ALGO_NAMES})
-
-    # 1. Update from closed real positions
-    trade_history = load_json(TRADE_HISTORY_PATH, [])
-    open_positions = {p.symbol for p in trading_client.get_all_positions()}
-    updated_trades = []
-    alpha = 0.08  # EMA learning rate
-
-    for tr in trade_history:
-        sym = tr["symbol"]
-        if not tr.get("closed", False) and sym not in open_positions and sym in latest_prices:
-            exit_px = latest_prices[sym]
-            realized_ret = (exit_px - tr["entry_price"]) / tr["entry_price"]
-            tr["closed"] = True
-            tr["exit_price"] = exit_px
-            tr["realized_ret"] = round(realized_ret, 5)
-
-            for algo, sig in tr["algo_votes"].items():
-                if abs(sig) > 0.1:
-                    alignment = np.sign(sig) * realized_ret
-                    reward = 1.0 + np.clip(alignment * 15.0, -0.35, 0.35)
-                    multipliers[algo] = float(np.clip((1 - alpha) * multipliers.get(algo, 1.0) + alpha * reward, 0.25, 2.5))
-        updated_trades.append(tr)
-    save_json(TRADE_HISTORY_PATH, updated_trades[-300:])
-
-    # 2. Update from shadow trades (unexecuted high-conviction signals evaluated after 60 mins)
-    shadow_trades = load_json(SHADOW_TRADES_PATH, [])
-    now = datetime.now(timezone.utc)
-    updated_shadows = []
-
-    for sh in shadow_trades:
-        sym = sh["symbol"]
-        created = datetime.fromisoformat(sh["timestamp"])
-        if not sh.get("evaluated", False) and (now - created) >= timedelta(minutes=60) and sym in latest_prices:
-            eval_px = latest_prices[sym]
-            shadow_ret = (eval_px - sh["entry_price"]) / sh["entry_price"]
-            sh["evaluated"] = True
-            sh["shadow_ret"] = round(shadow_ret, 5)
-
-            for algo, sig in sh["algo_votes"].items():
-                if abs(sig) > 0.1:
-                    alignment = np.sign(sig) * shadow_ret
-                    reward = 1.0 + np.clip(alignment * 10.0, -0.20, 0.20)
-                    multipliers[algo] = float(np.clip((1 - alpha * 0.5) * multipliers.get(algo, 1.0) + (alpha * 0.5) * reward, 0.25, 2.5))
-        updated_shadows.append(sh)
-    save_json(SHADOW_TRADES_PATH, updated_shadows[-500:])
-
-    leaderboard["live_ema_multipliers"] = {k: round(v, 4) for k, v in multipliers.items()}
-    save_json(LEADERBOARD_PATH, leaderboard)
-    return multipliers
-
-
-def train_20_algo_meta_learner(raw_history):
-    print("Running deep walk-forward training across 20 algorithms & market regimes...")
-    X_list, sig_list, y_list, reg_list = [], [], [], []
-
-    for sym, group in raw_history.groupby("symbol"):
-        if len(group) < 80:
-            continue
-        X_ml, _, y_fwd, regime = compute_features_and_signals(group, base_models=None)
-        valid = y_fwd.notna()
-        X_list.append(X_ml[valid])
-        y_list.append(y_fwd[valid])
-        reg_list.append(regime[valid])
-
-    X_all = pd.concat(X_list, ignore_index=True)
-    y_all = pd.concat(y_list, ignore_index=True)
-
-    # Purged Walk-Forward Split (12-bar purge gap prevents multi-bar label leakage)
-    split_idx = int(len(X_all) * 0.70)
-    purge_gap = 12
-    X_tr, y_tr = X_all.iloc[:split_idx], y_all.iloc[:split_idx]
-
-    print(f"Training 4 base ML algorithms on {len(X_tr):,} bars (with {purge_gap}-bar purge gap)...")
-    base_models = {
-        "ridge": make_pipeline(StandardScaler(), Ridge(alpha=10.0)).fit(X_tr, y_tr),
-        "rf": RandomForestRegressor(n_estimators=60, max_depth=6, random_state=42, n_jobs=-1).fit(X_tr, y_tr),
-        "gb": GradientBoostingRegressor(n_estimators=60, max_depth=3, learning_rate=0.05, random_state=42).fit(X_tr, y_tr),
-        "mlp": make_pipeline(StandardScaler(), MLPRegressor(hidden_layer_sizes=(32, 16), max_iter=150, random_state=42)).fit(X_tr, y_tr),
+    return {
+        "g": g, "X_ml": X_ml, "tech": tech.values.astype(np.float32),
+        "choppy": choppy, "bod": bod, "remaining": remaining, "target": target,
+        "o": g["open"].values.astype(np.float64), "h": h.values.astype(np.float64),
+        "l": l.values.astype(np.float64), "c": c.values.astype(np.float64),
     }
 
-    # Build out-of-sample signal matrix
-    oos_sigs, oos_y, oos_reg = [], [], []
-    for sym, group in raw_history.groupby("symbol"):
-        if len(group) < 80:
-            continue
-        _, sigs, y_fwd, regime = compute_features_and_signals(group, base_models=base_models)
-        valid = y_fwd.notna()
-        sigs_v, y_v, reg_v = sigs[valid], y_fwd[valid], regime[valid]
-        oos_start = int(len(sigs_v) * 0.70) + purge_gap
-        if oos_start < len(sigs_v):
-            oos_sigs.append(sigs_v.iloc[oos_start:])
-            oos_y.append(y_v.iloc[oos_start:])
-            oos_reg.append(pd.Series(reg_v[oos_start:]))
 
-    S_oos = pd.concat(oos_sigs, ignore_index=True)
-    Y_oos = pd.concat(oos_y, ignore_index=True)
-    R_oos = pd.concat(oos_reg, ignore_index=True)
+def ml_signals(bundle, X_ml):
+    n = len(X_ml)
+    out = np.zeros((n, 4), dtype=np.float32)
+    if bundle is None:
+        return out
+    for j, k in enumerate(ML_KEYS):
+        pred = bundle["models"][k].predict(X_ml)
+        out[:, j] = np.tanh(pred / (2.0 * bundle["scales"][k]))
+    return out
 
-    # Step 4: Positive-only Ridge Meta-Learner per Regime (prevents signal inversion)
-    regime_weights = {}
-    for reg_name in ["TRENDING", "CHOPPY"]:
-        mask = (R_oos == reg_name)
-        if mask.sum() > 50:
-            meta = Ridge(alpha=50.0, positive=True, fit_intercept=False).fit(S_oos[mask], Y_oos[mask])
-            w = dict(zip(ALGO_NAMES, meta.coef_))
-        else:
-            meta = Ridge(alpha=50.0, positive=True, fit_intercept=False).fit(S_oos, Y_oos)
-            w = dict(zip(ALGO_NAMES, meta.coef_))
-        regime_weights[reg_name] = w
 
-    # Evaluate individual out-of-sample Sharpe & Win Rate
-    existing_lb = load_json(LEADERBOARD_PATH, {})
-    live_multipliers = existing_lb.get("live_ema_multipliers", {a: 1.0 for a in ALGO_NAMES})
+def train_ml(frames, d_ml_end, d_scale_end):
+    """Fit base models on dates < d_ml_end ONLY. Scale signals using label-free
+    predictions on the following (GA-train) days."""
+    from sklearn.linear_model import Ridge
+    from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+    from sklearn.neural_network import MLPRegressor
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.pipeline import make_pipeline
 
-    leaderboard_rows = []
-    for algo in ALGO_NAMES:
-        strat_ret = np.sign(S_oos[algo]) * Y_oos
-        active = strat_ret[S_oos[algo].abs() > 0.1]
-        sharpe = float(active.mean() / (active.std() + 1e-9)) if len(active) > 10 else 0.0
-        win_rate = float((active > 0).mean() * 100) if len(active) > 10 else 50.0
-        leaderboard_rows.append({
-            "algorithm": algo,
-            "oos_sharpe": round(sharpe, 4),
-            "win_rate_pct": round(win_rate, 1),
-            "trending_weight": round(float(regime_weights["TRENDING"][algo]), 6),
-            "choppy_weight": round(float(regime_weights["CHOPPY"][algo]), 6),
-            "live_ema_multiplier": round(float(live_multipliers.get(algo, 1.0)), 4)
-        })
-
-    leaderboard_rows.sort(key=lambda x: x["oos_sharpe"], reverse=True)
-    save_json(LEADERBOARD_PATH, {
-        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "live_ema_multipliers": live_multipliers,
-        "rankings": leaderboard_rows
-    })
-
-    print("\n--- TOP 5 PERFORMING ALGORITHMS (PURGED OUT-OF-SAMPLE) ---")
-    for r in leaderboard_rows[:5]:
-        print(f"  {r['algorithm']:26s} | Sharpe: {r['oos_sharpe']:+.3f} | WinRate: {r['win_rate_pct']:4.1f}% | LiveMult: {r['live_ema_multiplier']:.2f}x")
-
-    oos_preds = S_oos.values @ np.array([regime_weights["CHOPPY"][a] for a in ALGO_NAMES])
-    bundle = {
-        "trained_at": datetime.now(timezone.utc).isoformat(),
-        "base_models": base_models,
-        "regime_weights": regime_weights,
-        "pred_std": float(np.std(oos_preds) + 1e-6)
+    Xs, ys = [], []
+    for f in frames:
+        m = (f["day"] < d_ml_end) & ~np.isnan(f["target"])
+        Xs.append(f["X_ml"][m]); ys.append(f["target"][m])
+    X, y = pd.concat(Xs, ignore_index=True), np.concatenate(ys)
+    if len(X) > 80_000:
+        sel = np.random.default_rng(0).choice(len(X), 80_000, replace=False)
+        X, y = X.iloc[sel], y[sel]
+    print(f"Fitting 4 base ML models on {len(X):,} rows from the ML segment only...")
+    models = {
+        "ridge": make_pipeline(StandardScaler(), Ridge(alpha=10.0)).fit(X, y),
+        "rf": RandomForestRegressor(n_estimators=60, max_depth=6, min_samples_leaf=50,
+                                    random_state=42, n_jobs=-1).fit(X, y),
+        "gb": GradientBoostingRegressor(n_estimators=60, max_depth=3, learning_rate=0.05,
+                                        subsample=0.7, random_state=42).fit(X, y),
+        "mlp": make_pipeline(StandardScaler(), MLPRegressor(hidden_layer_sizes=(32, 16), max_iter=150,
+                                                            random_state=42)).fit(X, y),
     }
-    joblib.dump(bundle, MODEL_PATH)
-    return bundle
+    Xr = pd.concat([f["X_ml"][(f["day"] >= d_ml_end) & (f["day"] < d_scale_end)] for f in frames],
+                   ignore_index=True)
+    scales = {k: float(np.std(m.predict(Xr)) + 1e-9) for k, m in models.items()}
+    return {"models": models, "scales": scales, "trained_at": datetime.now(timezone.utc).isoformat()}
 
 
-def run_ensemble_bot(bundle):
-    account = trading_client.get_account()
-    print(f"\nConnected to Alpaca ({'PAPER' if IS_PAPER else 'LIVE'} mode).")
-    print(f"Account #{account.account_number} | Equity: ${float(account.equity):,.2f} | Buying Power: ${float(account.buying_power):,.2f}")
-
-    # Fetch recent bars for regime detection, live scoring, and feedback updates
-    live_bars = fetch_historical_bars(WATCHLIST, days_back=4)
-    if live_bars.empty:
-        print("No recent bar data returned.")
-        return
-
-    latest_prices = {sym: float(g.sort_values("timestamp")["close"].iloc[-1]) for sym, g in live_bars.groupby("symbol")}
-    live_multipliers = update_learning_memory(latest_prices)
-
-    clock = trading_client.get_clock()
-    if not clock.is_open:
-        print("Market is currently closed. Learning memory & leaderboard updated.")
-        return
-
-    regime = detect_market_regime(live_bars)
-    base_weights = bundle["regime_weights"].get(regime, bundle["regime_weights"]["CHOPPY"])
-    effective_weights = np.array([base_weights[a] * live_multipliers.get(a, 1.0) for a in ALGO_NAMES])
-    print(f"Active Market Regime: {regime}")
-
-    scores = {}
-    for sym, group in live_bars.groupby("symbol"):
-        if sym in ("SPY", "QQQ") or len(group) < 35:
+# --------------------------------------------------------------------------
+# Backtest engine (vectorised path evaluation)
+# --------------------------------------------------------------------------
+def build_paths(o, h, l, c, day, hmax):
+    """For every bar t: entry = open[t+1]; paths of low/high/close of bars t+1..t+hmax
+    relative to entry, restricted to the same session (NaN beyond; closes carry forward)."""
+    n = len(c)
+    low = np.full((n, hmax), np.nan, np.float32)
+    high = np.full((n, hmax), np.nan, np.float32)
+    close = np.full((n, hmax), np.nan, np.float32)
+    entry = np.full(n, np.nan)
+    valid1 = np.zeros(n, bool)
+    if n < 3:
+        return entry, valid1, low, high, close
+    entry[:-1] = o[1:]
+    valid1[:-1] = day[1:] == day[:-1]
+    carry = np.full(n, np.nan)
+    for k in range(1, hmax + 1):
+        if k >= n:
+            close[:, k - 1] = carry
             continue
-        _, sigs, _, _ = compute_features_and_signals(group, base_models=bundle["base_models"])
-        latest_sig = sigs.iloc[-1].values
-        meta_pred = float(np.dot(latest_sig, effective_weights))
-        bull_votes = int((latest_sig > 0.1).sum())
-        bear_votes = int((latest_sig < -0.1).sum())
-        scores[sym] = {
-            "meta_pred": meta_pred,
-            "price": float(group.sort_values("timestamp")["close"].iloc[-1]),
-            "bull": bull_votes,
-            "bear": bear_votes,
-            "algo_votes": dict(zip(ALGO_NAMES, [round(float(x), 4) for x in latest_sig]))
-        }
+        v = np.zeros(n, bool)
+        v[:n - k] = day[k:] == day[:-k]
+        v &= valid1
+        lk = np.full(n, np.nan); hk = np.full(n, np.nan); ck = np.full(n, np.nan)
+        lk[:n - k] = l[k:]; hk[:n - k] = h[k:]; ck[:n - k] = c[k:]
+        low[:, k - 1] = np.where(v, lk / entry - 1, np.nan)
+        high[:, k - 1] = np.where(v, hk / entry - 1, np.nan)
+        carry = np.where(v, ck / entry - 1, carry)
+        close[:, k - 1] = carry
+    return entry, valid1, low, high, close
 
-    buy_threshold = bundle["pred_std"] * 0.35
-    ranked = sorted(scores.items(), key=lambda x: x[1]["meta_pred"], reverse=True)
-    print(f"Scored {len(scores)} symbols | Regime: {regime} | Buy Threshold: {buy_threshold:.6f}")
 
-    # 1. Manage existing positions
-    positions = trading_client.get_all_positions()
-    held_symbols = set()
-    for pos in positions:
-        sym = pos.symbol
-        held_symbols.add(sym)
-        pl_pct = float(pos.unrealized_plpc) * 100
-        info = scores.get(sym)
-        if pl_pct >= 5.0:
-            trading_client.close_position(sym)
-            print(f"ENSEMBLE TAKE-PROFIT {sym}: +{pl_pct:.2f}%")
-        elif pl_pct <= -2.5:
-            trading_client.close_position(sym)
-            print(f"ENSEMBLE STOP-LOSS {sym}: {pl_pct:.2f}%")
-        elif info and info["meta_pred"] < -buy_threshold:
-            trading_client.close_position(sym)
-            print(f"ENSEMBLE EXIT {sym}: meta_pred={info['meta_pred']:.6f} ({info['bear']}/20 bearish)")
+def _greedy_py(pos, ext):
+    n = len(pos)
+    keep = np.zeros(n, np.bool_)
+    busy = -1
+    for i in range(n):
+        if pos[i] >= busy:
+            keep[i] = True
+            busy = pos[i] + ext[i]
+    return keep
 
-    # 2. Execute top buys & log attribution + shadow trades
-    trade_history = load_json(TRADE_HISTORY_PATH, [])
-    shadow_trades = load_json(SHADOW_TRADES_PATH, [])
-    max_positions = 12
-    alloc_per_trade = min(float(account.equity) * 0.08, float(account.buying_power) * 0.45)
-    orders_placed = 0
 
-    for sym, info in ranked:
-        if info["meta_pred"] < buy_threshold:
+_greedy = njit(cache=True)(_greedy_py) if njit else _greedy_py
+
+
+@dataclass
+class Segment:
+    name: str
+    S: np.ndarray
+    choppy: np.ndarray
+    day: np.ndarray
+    pos: np.ndarray
+    low: np.ndarray
+    high: np.ndarray
+    close: np.ndarray
+    n_days: int
+
+
+def build_segments(frames, ml_bundle, cfg, bounds):
+    """bounds: dict name -> (day_start, day_end)."""
+    parts = {k: [] for k in ["S", "choppy", "day", "pos", "low", "high", "close"]}
+    for sid, f in enumerate(frames):
+        n = len(f["c"])
+        S = np.hstack([f["tech"], ml_signals(ml_bundle, f["X_ml"])]).astype(np.float32)
+        entry, valid1, low, high, close = build_paths(f["o"], f["h"], f["l"], f["c"], f["day"], cfg.hmax)
+        ok = valid1 & (f["bod"] >= cfg.min_bod) & (f["remaining"] >= 3) & np.isfinite(entry)
+        parts["S"].append(S[ok]); parts["choppy"].append(f["choppy"][ok]); parts["day"].append(f["day"][ok])
+        parts["pos"].append((sid * BIG + np.arange(n, dtype=np.int64))[ok])
+        parts["low"].append(low[ok]); parts["high"].append(high[ok]); parts["close"].append(close[ok])
+    cat = {k: np.concatenate(v) for k, v in parts.items()}
+    segs = {}
+    for name, (a, b) in bounds.items():
+        m = (cat["day"] >= a) & (cat["day"] < b)
+        segs[name] = Segment(name, cat["S"][m], cat["choppy"][m], cat["day"][m] - a, cat["pos"][m],
+                             cat["low"][m], cat["high"][m], cat["close"][m], b - a)
+    return segs
+
+
+def run_strategy(g, seg, cfg):
+    """Returns (day, score, net_return) of trades actually taken."""
+    p = decode(g)
+    w = p["weights"]
+    denom = np.abs(w).sum()
+    empty = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
+    if denom < 1e-6 or seg.S.shape[0] == 0:
+        return empty
+    H = int(np.clip(p["horizon"], 1, cfg.hmax))
+    score = seg.S @ (w / denom).astype(np.float32)
+    thr = p["entry_thr"] + p["choppy_pen"] * seg.choppy
+    cand = np.flatnonzero(score > thr)
+    if cand.size == 0:
+        return empty
+
+    lows, highs = seg.low[cand, :H], seg.high[cand, :H]
+    stop_hit, tp_hit = lows <= -p["stop"], highs >= p["take_profit"]
+    has_s, has_t = stop_hit.any(1), tp_hit.any(1)
+    fs, ft = stop_hit.argmax(1), tp_hit.argmax(1)
+    stop_first = has_s & (~has_t | (fs <= ft))   # conservative: stop wins ties
+    tp_first = has_t & ~stop_first
+    held_ret = np.nan_to_num(seg.close[cand, H - 1].astype(np.float64))
+    ret = np.where(stop_first, -p["stop"], np.where(tp_first, p["take_profit"], held_ret))
+    ext = np.where(stop_first, fs + 1, np.where(tp_first, ft + 1, H)).astype(np.int64)
+
+    keep = _greedy(seg.pos[cand].astype(np.int64), ext)
+    idx = cand[keep]
+    day = seg.day[idx].astype(np.int64)
+    sc = score[idx].astype(np.float64)
+    net = ret[keep] - 2.0 * cfg.cost_bps / 1e4
+
+    # portfolio cap: only the top-K scoring trades per day count
+    order = np.lexsort((-sc, day))
+    day, sc, net = day[order], sc[order], net[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(day)) + 1]
+    counts = np.diff(np.r_[starts, len(day)])
+    rank = np.arange(len(day)) - np.repeat(starts, counts)
+    m = rank < cfg.max_positions
+    return day[m], sc[m], net[m]
+
+
+def _sharpe(x):
+    s = x.std()
+    return float(x.mean() / s * np.sqrt(252)) if s > 1e-9 else 0.0
+
+
+def fitness(g, seg, cfg, n_folds=3):
+    day, _, net = run_strategy(g, seg, cfg)
+    min_trades = max(30, int(0.4 * seg.n_days))
+    n = len(net)
+    if n < min_trades:
+        return -5.0 + n / min_trades
+    daily = np.bincount(day, weights=net / cfg.max_positions, minlength=seg.n_days)
+    folds = [_sharpe(x) for x in np.array_split(daily, n_folds)]
+    fit = float(np.mean(folds) - 0.5 * np.std(folds))
+    n_active = int((np.abs(g[:N_W]) > 0.05).sum())
+    return fit - cfg.sparsity_pen * n_active
+
+
+def metrics(g, seg, cfg):
+    day, _, net = run_strategy(g, seg, cfg)
+    if len(net) == 0:
+        return {"sharpe": 0.0, "total_return_pct": 0.0, "trades": 0, "win_rate_pct": 0.0,
+                "avg_trade_bps": 0.0, "max_drawdown_pct": 0.0}
+    daily = np.bincount(day, weights=net / cfg.max_positions, minlength=seg.n_days)
+    eq = np.cumsum(daily)
+    dd = float((np.maximum.accumulate(eq) - eq).max())
+    return {"sharpe": round(_sharpe(daily), 3), "total_return_pct": round(float(daily.sum() * 100), 2),
+            "trades": int(len(net)), "win_rate_pct": round(float((net > 0).mean() * 100), 1),
+            "avg_trade_bps": round(float(net.mean() * 1e4), 2), "max_drawdown_pct": round(dd * 100, 2)}
+
+
+# --------------------------------------------------------------------------
+# Genetic algorithm
+# --------------------------------------------------------------------------
+def random_genome(rng):
+    w = rng.uniform(-1, 1, N_W) * (rng.random(N_W) < 0.6)  # start sparse
+    p = rng.uniform(LO[N_W:], HI[N_W:])
+    return np.r_[w, p]
+
+
+def tournament(pop, fits, rng, k):
+    idx = rng.integers(0, len(pop), k)
+    return pop[idx[np.argmax(fits[idx])]]
+
+
+def crossover(a, b, rng):
+    mask = rng.random(GENOME_LEN) < 0.5
+    alpha = rng.uniform(-0.25, 1.25, GENOME_LEN)  # BLX-style blend
+    blend = alpha * a + (1 - alpha) * b
+    child = np.where(mask, blend, a)
+    return np.clip(child, LO, HI)
+
+
+def mutate(g, rng, p_mut, sigma_frac):
+    g = g.copy()
+    m = rng.random(GENOME_LEN) < p_mut
+    g[m] += rng.normal(0, sigma_frac, m.sum()) * (HI - LO)[m]
+    zero = (rng.random(N_W) < 0.02)       # occasional hard sparsification
+    g[:N_W][zero] = 0.0
+    return np.clip(g, LO, HI)
+
+
+def evolve(train, val, cfg, rng, seeds=None):
+    pop = [random_genome(rng) for _ in range(cfg.pop)]
+    if seeds:
+        for i, s in enumerate(seeds[:cfg.pop]):
+            pop[i] = np.clip(np.asarray(s, float), LO, HI)
+    pop = np.array(pop)
+
+    best_val, best_g, stale = -1e9, None, 0
+    hist = []
+    for gen in range(cfg.gens):
+        fits = np.array([fitness(g, train, cfg, 3) for g in pop])
+        order = np.argsort(-fits)
+        pop, fits = pop[order], fits[order]
+
+        # validation picks the champion (top-5 each generation)
+        improved = False
+        for g in pop[:5]:
+            vf = fitness(g, val, cfg, 2)
+            if vf > best_val:
+                best_val, best_g, improved = vf, g.copy(), True
+        stale = 0 if improved else stale + 1
+
+        hist.append({"gen": gen, "train_best": fits[0], "train_mean": float(np.mean(fits)),
+                     "val_best_so_far": best_val})
+        print(f"gen {gen:3d} | train best {fits[0]:+.3f} mean {np.mean(fits):+.3f} | "
+              f"val champion {best_val:+.3f} | stale {stale}")
+        if stale >= cfg.patience:
+            print(f"Early stop: no validation improvement for {cfg.patience} generations.")
             break
-        if sym in held_symbols:
+
+        sigma = 0.20 * (1 - 0.7 * gen / max(1, cfg.gens))
+        nxt = list(pop[:cfg.elite])
+        n_imm = int(cfg.immigrants * cfg.pop)
+        while len(nxt) < cfg.pop - n_imm:
+            a, b = tournament(pop, fits, rng, cfg.tourn), tournament(pop, fits, rng, cfg.tourn)
+            child = crossover(a, b, rng) if rng.random() < cfg.p_cross else a.copy()
+            nxt.append(mutate(child, rng, cfg.p_mut, sigma))
+        nxt += [random_genome(rng) for _ in range(n_imm)]
+        pop = np.array(nxt)
+    return best_g, best_val, pd.DataFrame(hist)
+
+
+# --------------------------------------------------------------------------
+# Training entry point
+# --------------------------------------------------------------------------
+def cmd_train(args):
+    cfg = Cfg(pop=args.pop, gens=args.gens, days=args.days, seed=args.seed,
+              cost_bps=args.cost_bps, max_positions=args.max_positions,
+              n_symbols=args.n_symbols, use_ml=not args.no_ml)
+    rng = np.random.default_rng(cfg.seed)
+    symbols = WATCHLIST[:cfg.n_symbols]
+
+    print(f"Fetching {cfg.days} days of 5-min bars for {len(symbols)} symbols...")
+    df = fetch_bars(symbols, cfg.days, refresh=args.refresh_data, synthetic=args.synthetic)
+    if df.empty:
+        print("No data returned."); return
+
+    dates = sorted(df["date"].unique())
+    n_days = len(dates)
+    if n_days < 40:
+        print(f"Only {n_days} sessions of data; need >= 40 for a meaningful split."); return
+    date2idx = {d: i for i, d in enumerate(dates)}
+    d1, d2, d3 = int(n_days * 0.25), int(n_days * 0.65), int(n_days * 0.825)
+    bounds = {"train": (d1, d2), "val": (d2, d3), "test": (d3, n_days)}
+    print(f"{n_days} sessions -> ML [0,{d1}) | TRAIN [{d1},{d2}) | VAL [{d2},{d3}) | TEST [{d3},{n_days})")
+
+    frames = []
+    for sym, g in df.groupby("symbol"):
+        if len(g) < 200:
             continue
+        f = compute_symbol_frame(g)
+        f["day"] = f["g"]["date"].map(date2idx).values.astype(np.int64)
+        f["symbol"] = sym
+        frames.append(f)
+    print(f"Computed signals for {len(frames)} symbols.")
 
-        if len(held_symbols) < max_positions and alloc_per_trade >= 100:
-            qty = int(alloc_per_trade // info["price"])
-            if qty > 0:
-                order = MarketOrderRequest(
-                    symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY
-                )
-                trading_client.submit_order(order)
-                held_symbols.add(sym)
-                orders_placed += 1
-                trade_history.append({
-                    "symbol": sym,
-                    "entry_time": datetime.now(timezone.utc).isoformat(),
-                    "entry_price": info["price"],
-                    "regime": regime,
-                    "meta_pred": round(info["meta_pred"], 6),
-                    "algo_votes": info["algo_votes"],
-                    "closed": False
-                })
-                print(f"ENSEMBLE BUY: {sym} @ ${info['price']:.2f} | Meta-Pred: {info['meta_pred']:+.6f} ({info['bull']}/20 bull) | Qty: {qty}")
-        else:
-            # Step 5: Record shadow trade when capital/slots are full so the bot still learns
-            shadow_trades.append({
-                "symbol": sym,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "entry_price": info["price"],
-                "regime": regime,
-                "meta_pred": round(info["meta_pred"], 6),
-                "algo_votes": info["algo_votes"],
-                "evaluated": False
-            })
+    ml_bundle = None
+    if cfg.use_ml:
+        ml_bundle = train_ml(frames, d1, d2)
+        joblib.dump(ml_bundle, ML_PATH)
 
-    save_json(TRADE_HISTORY_PATH, trade_history[-300:])
-    save_json(SHADOW_TRADES_PATH, shadow_trades[-500:])
-    print(f"Run complete. Orders placed: {orders_placed} | Shadow signals logged: {len([s for s in shadow_trades if not s['evaluated']])}")
+    segs = build_segments(frames, ml_bundle, cfg, bounds)
+    for k, s in segs.items():
+        print(f"  segment {k:5s}: {s.S.shape[0]:,} tradable bars over {s.n_days} sessions")
+
+    seeds = None
+    if args.warm_start and os.path.exists(CHAMPION_PATH):
+        prev = load_json(CHAMPION_PATH, {})
+        if "genome" in prev:
+            base = np.array(prev["genome"], float)
+            seeds = [base] + [mutate(base, rng, 0.15, 0.05) for _ in range(15)]
+            print("Warm start: seeded population from previous champion.")
+
+    print(f"\nEvolving: population {cfg.pop}, up to {cfg.gens} generations "
+          f"({'numba' if njit else 'pure python; pip install numba for speed'})\n")
+    champ, val_fit, hist = evolve(segs["train"], segs["val"], cfg, rng, seeds)
+    hist.to_csv(HISTORY_PATH, index=False)
+
+    tr_m, va_m, te_m = (metrics(champ, segs[k], cfg) for k in ("train", "val", "test"))
+
+    # sanity baseline: how does the champion rank against random genomes on TEST?
+    rand_sh = [metrics(random_genome(rng), segs["test"], cfg)["sharpe"] for _ in range(200)]
+    pct = float((np.array(rand_sh) < te_m["sharpe"]).mean() * 100)
+
+    print("\n================ CHAMPION ================")
+    for name, m in (("TRAIN", tr_m), ("VAL  ", va_m), ("TEST ", te_m)):
+        print(f"{name}: Sharpe {m['sharpe']:+6.2f} | Return {m['total_return_pct']:+7.2f}% | "
+              f"Trades {m['trades']:5d} | Win {m['win_rate_pct']:5.1f}% | "
+              f"Avg {m['avg_trade_bps']:+6.1f} bps | MaxDD {m['max_drawdown_pct']:.2f}%")
+    print(f"TEST Sharpe beats {pct:.0f}% of 200 random genomes.")
+
+    d = decode(champ)
+    print("\nParams:", {k: (round(v, 4) if isinstance(v, float) else v)
+                        for k, v in d.items() if k != "weights"})
+    print("Top weights:")
+    for i in np.argsort(-np.abs(d["weights"]))[:8]:
+        print(f"  {ALGO_NAMES[i]:28s} {d['weights'][i]:+.3f}")
+
+    deployable = bool(va_m["sharpe"] > 0 and te_m["sharpe"] > 0 and te_m["trades"] >= 20 and pct >= 80)
+    save_json(CHAMPION_PATH, {
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "genome": champ.tolist(),
+        "weights": {ALGO_NAMES[i]: float(d["weights"][i]) for i in range(N_W)},
+        "params": {k: v for k, v in d.items() if k != "weights"},
+        "metrics": {"train": tr_m, "val": va_m, "test": te_m, "test_percentile_vs_random": pct},
+        "deployable": deployable,
+        "uses_ml": cfg.use_ml,
+        "cfg": asdict(cfg),
+    })
+    print(f"\nSaved {CHAMPION_PATH}. Deployable gate: {'PASS' if deployable else 'FAIL'}"
+          " (needs val & test Sharpe > 0, >= 20 test trades, beats 80% of random genomes).")
+    if not deployable:
+        print("Live trading will refuse this champion unless you pass --force.")
+
+
+# --------------------------------------------------------------------------
+# Live trading
+# --------------------------------------------------------------------------
+def _flatten(tc, sym):
+    from alpaca.trading.requests import GetOrdersRequest
+    from alpaca.trading.enums import QueryOrderStatus
+    try:
+        for o in tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym])):
+            tc.cancel_order_by_id(o.id)
+        time.sleep(0.6)
+        tc.close_position(sym)
+        return True
+    except Exception as e:
+        print(f"  could not flatten {sym}: {e}")
+        return False
+
+
+def run_once(tc, champ, ml_bundle, args):
+    from alpaca.trading.requests import (MarketOrderRequest, TakeProfitRequest, StopLossRequest,
+                                         GetOrdersRequest)
+    from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, QueryOrderStatus
+
+    g = np.array(champ["genome"], float)
+    p = decode(g)
+    cfg = Cfg(**{k: v for k, v in champ["cfg"].items() if k in Cfg.__dataclass_fields__})
+    w = p["weights"]
+    wn = (w / (np.abs(w).sum() + 1e-9)).astype(np.float32)
+
+    acct = retry(tc.get_account, label="get_account")
+    equity, last_eq = float(acct.equity), float(acct.last_equity)
+    clock = retry(tc.get_clock, label="get_clock")
+    state = load_json(LIVE_STATE_PATH, {})
+    positions = {x.symbol: x for x in retry(tc.get_all_positions, label="get_positions")}
+    now = datetime.now(timezone.utc)
+    mins_to_close = (clock.next_close - clock.timestamp).total_seconds() / 60 if clock.is_open else 0
+    print(f"[{now:%H:%M:%S}Z] {'PAPER' if IS_PAPER else 'LIVE'} equity ${equity:,.0f} "
+          f"({(equity / last_eq - 1) * 100:+.2f}% today) | market {'open' if clock.is_open else 'closed'}")
+
+    # reconcile: bot-tracked positions that disappeared (stop/TP hit) -> log result
+    closed = load_json(LIVE_CLOSED_PATH, [])
+    for sym in list(state.keys()):
+        if sym in positions:
+            state[sym]["entry_price"] = float(positions[sym].avg_entry_price)
+            continue
+        info = state.pop(sym)
+        try:
+            od = retry(lambda: tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=[sym], limit=10)),
+                       label="closed orders")
+            sells = [o for o in od if o.side == OrderSide.SELL and o.filled_avg_price]
+            if sells:
+                px = float(sells[0].filled_avg_price)
+                info.update({"exit_price": px, "ret": px / info["entry_price"] - 1,
+                             "exit_time": now.isoformat()})
+                closed.append(info)
+                print(f"  closed {sym}: {info['ret'] * 100:+.2f}%")
+        except Exception as e:
+            print(f"  reconcile {sym}: {e}")
+    save_json(LIVE_CLOSED_PATH, closed[-1000:])
+
+    # kill switch
+    if equity / last_eq - 1 < -args.daily_loss_limit:
+        print(f"Daily loss limit hit ({args.daily_loss_limit * 100:.1f}%). Flattening bot positions.")
+        for sym in list(state.keys()):
+            _flatten(tc, sym)
+        save_json(LIVE_STATE_PATH, {})
+        return
+
+    # time-based exits (matches backtest horizon / no overnight holds)
+    for sym, info in list(state.items()):
+        age = (now - datetime.fromisoformat(info["entry_time"])).total_seconds() / 60
+        if sym in positions and (age >= p["horizon"] * BAR_MIN or mins_to_close <= 10):
+            print(f"  time exit {sym} (held {age:.0f} min)")
+            if _flatten(tc, sym):
+                state.pop(sym, None)
+    save_json(LIVE_STATE_PATH, state)
+
+    if not clock.is_open or mins_to_close <= 20:
+        return
+
+    # signals
+    df = fetch_bars(WATCHLIST, 5, use_cache=False, synthetic=False)
+    if df.empty:
+        print("No bar data."); return
+    open_orders = retry(lambda: tc.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN)),
+                        label="open orders")
+    busy = set(positions.keys()) | {o.symbol for o in open_orders}
+    cands = []
+    for sym, grp in df.groupby("symbol"):
+        if len(grp) < 80 or sym in busy:
+            continue
+        f = compute_symbol_frame(grp)
+        if f["bod"][-1] < cfg.min_bod:
+            continue
+        if (now - f["g"]["timestamp"].iloc[-1].to_pydatetime()).total_seconds() > 12 * 60:
+            continue  # stale bar
+        S = np.hstack([f["tech"][-1:], ml_signals(ml_bundle, f["X_ml"].iloc[[-1]])]).astype(np.float32)
+        score = float(S[0] @ wn)
+        thr = p["entry_thr"] + (p["choppy_pen"] if f["choppy"][-1] else 0.0)
+        if score > thr:
+            cands.append((score, sym, float(f["c"][-1]), S[0]))
+    cands.sort(reverse=True)
+
+    slots = cfg.max_positions - len(state)
+    print(f"  {len(cands)} signals above threshold | {slots} open slots")
+    alloc = min(equity * args.position_pct, float(acct.buying_power) * 0.9 / max(1, cfg.max_positions))
+    for score, sym, px, S in cands[:max(0, slots)]:
+        qty = int(alloc // px)
+        if qty < 1:
+            continue
+        try:
+            order = tc.submit_order(MarketOrderRequest(
+                symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=TakeProfitRequest(limit_price=round(px * (1 + p["take_profit"]), 2)),
+                stop_loss=StopLossRequest(stop_price=round(px * (1 - p["stop"]), 2))))
+            state[sym] = {"entry_time": now.isoformat(), "entry_price": px, "score": round(score, 4),
+                          "order_id": str(order.id), "qty": qty,
+                          "signals": {ALGO_NAMES[i]: round(float(S[i]), 3) for i in range(N_W)}}
+            print(f"  BUY {sym} x{qty} @ ~{px:.2f} | score {score:+.3f} | "
+                  f"SL {p['stop'] * 100:.2f}% TP {p['take_profit'] * 100:.2f}% | hold <= {p['horizon']} bars")
+        except Exception as e:
+            print(f"  order failed {sym}: {e}")
+    save_json(LIVE_STATE_PATH, state)
+
+
+def cmd_trade(args):
+    champ = load_json(CHAMPION_PATH, None)
+    if not champ:
+        print("No champion found. Run: python paca.py train"); return
+    if not champ.get("deployable") and not args.force:
+        print("Champion failed the deployability gate (see `status`). Retrain, or pass --force."); return
+    if not IS_PAPER and not args.allow_live:
+        print("ALPACA_BASE_URL is not a paper endpoint. Pass --allow-live if you really mean it."); return
+    ml_bundle = joblib.load(ML_PATH) if champ.get("uses_ml") and os.path.exists(ML_PATH) else None
+    if champ.get("uses_ml") and ml_bundle is None:
+        print(f"{ML_PATH} missing; retrain."); return
+
+    from alpaca.trading.client import TradingClient
+    tc = TradingClient(API_KEY, SECRET_KEY, paper=IS_PAPER)
+
+    while True:
+        try:
+            run_once(tc, champ, ml_bundle, args)
+        except Exception as e:
+            import traceback
+            print(f"run error: {type(e).__name__}: {e}")
+            tb = traceback.extract_tb(e.__traceback__)[-1]
+            print(f"  (at line {tb.lineno} in {tb.name}; will retry next cycle)" if not args.once else
+                  f"  (at line {tb.lineno} in {tb.name})")
+        if args.once:
+            break
+        sleep = BAR_MIN * 60 - (time.time() % (BAR_MIN * 60)) + 15
+        time.sleep(sleep)
+
+
+def cmd_status(args):
+    c = load_json(CHAMPION_PATH, None)
+    if not c:
+        print("No champion yet."); return
+    print(f"Trained: {c['trained_at']} | deployable: {c['deployable']}")
+    for k, m in c["metrics"].items():
+        print(f"  {k}: {m}")
+    print("Params:", c["params"])
+    for k, v in sorted(c["weights"].items(), key=lambda kv: -abs(kv[1])):
+        if abs(v) > 0.05:
+            print(f"  {k:28s} {v:+.3f}")
+    closed = load_json(LIVE_CLOSED_PATH, [])
+    if closed:
+        r = np.array([x["ret"] for x in closed])
+        print(f"\nLive closed trades: {len(r)} | win {np.mean(r > 0) * 100:.1f}% | avg {r.mean() * 1e4:+.1f} bps")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="GA trading bot")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    t = sub.add_parser("train")
+    t.add_argument("--pop", type=int, default=120)
+    t.add_argument("--gens", type=int, default=60)
+    t.add_argument("--days", type=int, default=120)
+    t.add_argument("--n-symbols", type=int, default=40)
+    t.add_argument("--seed", type=int, default=42)
+    t.add_argument("--cost-bps", type=float, default=6.0, help="per side")
+    t.add_argument("--max-positions", type=int, default=10)
+    t.add_argument("--warm-start", action="store_true")
+    t.add_argument("--refresh-data", action="store_true")
+    t.add_argument("--no-ml", action="store_true", help="disable the 4 sklearn signals")
+    t.add_argument("--synthetic", action="store_true", help="fake data smoke test")
+    t.set_defaults(fn=cmd_train)
+
+    r = sub.add_parser("trade")
+    r.add_argument("--once", action="store_true")
+    r.add_argument("--force", action="store_true")
+    r.add_argument("--allow-live", action="store_true")
+    r.add_argument("--position-pct", type=float, default=0.05)
+    r.add_argument("--daily-loss-limit", type=float, default=0.03)
+    r.set_defaults(fn=cmd_trade)
+
+    s = sub.add_parser("status")
+    s.set_defaults(fn=cmd_status)
+
+    args = ap.parse_args()
+    args.fn(args)
 
 
 if __name__ == "__main__":
-    force_train = "--train" in sys.argv or not os.path.exists(MODEL_PATH)
-    if force_train:
-        print("Fetching 60 days of 5-minute bars for deep regime & walk-forward training...")
-        raw_history = fetch_historical_bars(WATCHLIST[:35], days_back=60)
-        bundle = train_20_algo_meta_learner(raw_history)
-    else:
-        print(f"Loading existing meta-ensemble ({MODEL_PATH}) for fast intraday inference...")
-        bundle = joblib.load(MODEL_PATH)
-
-    run_ensemble_bot(bundle)
+    main()
