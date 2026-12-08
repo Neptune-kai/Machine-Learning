@@ -29,6 +29,7 @@ USAGE
   python paca.py train --warm-start         # seed from previous champion
   python paca.py train --synthetic          # smoke test, no API keys needed
   python paca.py status                     # show champion + metrics
+  python paca.py algos                      # per-algo leaderboard + ablation
   python paca.py trade --once               # one live pass (paper)
   python paca.py trade                      # loop every 5 minutes
   Retrain nightly after the close (cron) with:  train --warm-start
@@ -670,6 +671,13 @@ def cmd_train(args):
         print(f"  {ALGO_NAMES[i]:28s} {d['weights'][i]:+.3f}")
 
     deployable = bool(va_m["sharpe"] > 0 and te_m["sharpe"] > 0 and te_m["trades"] >= 20 and pct >= 80)
+    if args.no_save:
+        print("\n--no-save: champion NOT written (experiment only).")
+        return
+    if os.path.exists(CHAMPION_PATH):
+        import shutil
+        shutil.copy(CHAMPION_PATH, "ga_champion_prev.json")
+        print("\nPrevious champion backed up to ga_champion_prev.json")
     save_json(CHAMPION_PATH, {
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "genome": champ.tolist(),
@@ -773,19 +781,32 @@ def run_once(tc, champ, ml_bundle, args):
                         label="open orders")
     busy = set(positions.keys()) | {o.symbol for o in open_orders}
     cands = []
+    scored, n_stale, n_short, n_early = [], 0, 0, 0
     for sym, grp in df.groupby("symbol"):
-        if len(grp) < 80 or sym in busy:
+        if sym in busy:
+            continue
+        if len(grp) < 80:
+            n_short += 1
             continue
         f = compute_symbol_frame(grp)
         if f["bod"][-1] < cfg.min_bod:
+            n_early += 1
             continue
         if (now - f["g"]["timestamp"].iloc[-1].to_pydatetime()).total_seconds() > 12 * 60:
-            continue  # stale bar
+            n_stale += 1  # no recent bar (illiquid / halted)
+            continue
         S = np.hstack([f["tech"][-1:], ml_signals(ml_bundle, f["X_ml"].iloc[[-1]])]).astype(np.float32)
         score = float(S[0] @ wn)
         thr = p["entry_thr"] + (p["choppy_pen"] if f["choppy"][-1] else 0.0)
+        scored.append((score - thr, score, sym))
         if score > thr:
             cands.append((score, sym, float(f["c"][-1]), S[0]))
+    if scored:
+        scored.sort(reverse=True)
+        top = ", ".join(f"{sym} {sc:+.3f}" for _, sc, sym in scored[:3])
+        print(f"  scored {len(scored)} symbols (skipped: {n_stale} stale, {n_short} short history, "
+              f"{n_early} too early in session) | entry threshold {p['entry_thr']:.3f} "
+              f"(+{p['choppy_pen']:.3f} if choppy) | closest: {top}")
     cands.sort(reverse=True)
 
     slots = cfg.max_positions - len(state)
@@ -809,6 +830,79 @@ def run_once(tc, champ, ml_bundle, args):
         except Exception as e:
             print(f"  order failed {sym}: {e}")
     save_json(LIVE_STATE_PATH, state)
+
+
+def cmd_algos(args):
+    """Leaderboard: each algo alone (both directions) + ablation of the saved champion."""
+    cfg = Cfg(days=args.days, n_symbols=args.n_symbols, use_ml=not args.no_ml, cost_bps=args.cost_bps)
+    symbols = WATCHLIST[:cfg.n_symbols]
+    df = fetch_bars(symbols, cfg.days, refresh=args.refresh_data, synthetic=args.synthetic)
+    if df.empty:
+        print("No data returned."); return
+    dates = sorted(df["date"].unique())
+    n_days = len(dates)
+    if n_days < 40:
+        print(f"Only {n_days} sessions; need >= 40."); return
+    date2idx = {d: i for i, d in enumerate(dates)}
+    d1, d2, d3 = int(n_days * 0.25), int(n_days * 0.65), int(n_days * 0.825)
+    bounds = {"train": (d1, d2), "val": (d2, d3), "test": (d3, n_days)}
+
+    frames = []
+    for sym, g in df.groupby("symbol"):
+        if len(g) < 200:
+            continue
+        f = compute_symbol_frame(g)
+        f["day"] = f["g"]["date"].map(date2idx).values.astype(np.int64)
+        frames.append(f)
+    ml_bundle = train_ml(frames, d1, d2) if cfg.use_ml else None   # fresh, in-memory, same split
+    segs = build_segments(frames, ml_bundle, cfg, bounds)
+
+    base = np.zeros(GENOME_LEN)
+    base[N_W:] = [0.30, 0.015, 0.03, 12, 0.0]   # fixed neutral params: thr, stop, tp, horizon, choppy_pen
+
+    rows = []
+    for i, name in enumerate(ALGO_NAMES):
+        if ml_bundle is None and i >= len(TECH_ALGOS):
+            continue
+        best = None
+        for sign in (+1, -1):
+            g = base.copy(); g[i] = sign
+            m = {k: metrics(g, segs[k], cfg) for k in segs}
+            key = m["val"]["sharpe"] if m["val"]["trades"] >= 15 else -99
+            if best is None or key > best[0]:
+                best = (key, sign, m)
+        rows.append((best[2]["val"]["sharpe"] if best[0] > -99 else -99, name, best[1], best[2]))
+    rows.sort(reverse=True, key=lambda r: r[0])
+
+    print("\n=== STAND-ALONE ALGOS (fixed params: thr 0.30, stop 1.5%, TP 3%, hold 12 bars; best direction by VAL) ===")
+    print(f"{'algo':28s} dir   TRAIN   VAL    TEST | test trades | test win | consistent")
+    for _, name, sign, m in rows:
+        ok = all(m[k]["sharpe"] > 0 and m[k]["trades"] >= 15 for k in ("train", "val", "test"))
+        print(f"{name:28s} {'+' if sign > 0 else '-'}   {m['train']['sharpe']:+6.2f} {m['val']['sharpe']:+6.2f} "
+              f"{m['test']['sharpe']:+6.2f} | {m['test']['trades']:11d} | {m['test']['win_rate_pct']:7.1f}% | "
+              f"{'YES' if ok else 'no'}")
+    print("  dir '-' means the algo works as a CONTRARIAN signal (fade it).")
+    print("  'consistent' = positive Sharpe in train, val AND test with >= 15 trades each.")
+
+    champ = load_json(CHAMPION_PATH, None)
+    if champ:
+        g0 = np.array(champ["genome"], float)
+        full = {k: metrics(g0, segs[k], cfg)["sharpe"] for k in segs}
+        print("\n=== ABLATION: champion Sharpe change when one algo's weight is set to 0 ===")
+        print("(diagnostic only; segments overlap the champion's own training so don't tune on this)")
+        print(f"full champion: train {full['train']:+.2f} | val {full['val']:+.2f} | test {full['test']:+.2f}")
+        out = []
+        for i in np.argsort(-np.abs(g0[:N_W])):
+            if abs(g0[i]) < 0.05:
+                continue
+            g = g0.copy(); g[i] = 0.0
+            d = {k: metrics(g, segs[k], cfg)["sharpe"] - full[k] for k in segs}
+            out.append((d["val"] + d["test"], ALGO_NAMES[i], g0[i], d))
+        out.sort()
+        print(f"{'algo removed':28s} weight |  dTRAIN   dVAL   dTEST")
+        for _, name, w, d in out:
+            print(f"{name:28s} {w:+.2f}  | {d['train']:+6.2f} {d['val']:+6.2f} {d['test']:+6.2f}")
+        print("Most negative at the top = champion depends on that algo most. Positive = removing it HELPS.")
 
 
 def cmd_trade(args):
@@ -874,6 +968,7 @@ def main():
     t.add_argument("--refresh-data", action="store_true")
     t.add_argument("--no-ml", action="store_true", help="disable the 4 sklearn signals")
     t.add_argument("--synthetic", action="store_true", help="fake data smoke test")
+    t.add_argument("--no-save", action="store_true", help="run and report but keep the current champion")
     t.set_defaults(fn=cmd_train)
 
     r = sub.add_parser("trade")
@@ -883,6 +978,15 @@ def main():
     r.add_argument("--position-pct", type=float, default=0.05)
     r.add_argument("--daily-loss-limit", type=float, default=0.03)
     r.set_defaults(fn=cmd_trade)
+
+    a = sub.add_parser("algos", help="per-algo leaderboard + champion ablation")
+    a.add_argument("--days", type=int, default=120)
+    a.add_argument("--n-symbols", type=int, default=40)
+    a.add_argument("--cost-bps", type=float, default=6.0)
+    a.add_argument("--refresh-data", action="store_true")
+    a.add_argument("--no-ml", action="store_true")
+    a.add_argument("--synthetic", action="store_true")
+    a.set_defaults(fn=cmd_algos)
 
     s = sub.add_parser("status")
     s.set_defaults(fn=cmd_status)
