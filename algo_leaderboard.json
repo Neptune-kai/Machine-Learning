@@ -1,187 +1,122 @@
 {
-  "updated_at_utc": "2026-11-30T20:06:33.616440+00:00",
-  "live_ema_multipliers": {
-    "algo_01_sma_cross": 1.0,
-    "algo_02_bollinger_rev": 1.0,
-    "algo_03_vwap_reversion": 1.0,
-    "algo_04_atr_breakout": 1.0,
-    "algo_05_donchian_channel": 1.0,
-    "algo_06_bb_breakout": 1.0,
-    "algo_07_stoch_osc": 1.0,
-    "algo_08_rsi_momentum": 1.0,
-    "algo_09_ema_cross": 1.0,
-    "algo_10_ema_ribbon": 1.0,
-    "algo_11_macd_surge": 1.0,
-    "algo_12_volume_climax": 1.0,
-    "algo_13_obv_trend": 1.0,
-    "algo_14_keltner_squeeze": 1.0,
-    "algo_15_williams_r": 1.0,
-    "algo_16_gap_fade": 1.0,
-    "algo_17_ridge_ml": 1.0,
-    "algo_18_random_forest_ml": 1.0,
-    "algo_19_grad_boost_ml": 1.0,
-    "algo_20_neural_net_ml": 1.0
+  "algo_16_gap_fade": {
+    "sharpe": 0.0028,
+    "win_rate": 0.5103,
+    "signals_fired": 774,
+    "meta_weight": 0.000428
   },
-  "rankings": [
-    {
-      "algorithm": "algo_18_random_forest_ml",
-      "oos_sharpe": 0.1228,
-      "win_rate_pct": 55.1,
-      "trending_weight": 0.007705,
-      "choppy_weight": 0.004913,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_19_grad_boost_ml",
-      "oos_sharpe": 0.1072,
-      "win_rate_pct": 55.4,
-      "trending_weight": 0.005399,
-      "choppy_weight": 0.003965,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_17_ridge_ml",
-      "oos_sharpe": 0.05,
-      "win_rate_pct": 55.1,
-      "trending_weight": 0.0,
-      "choppy_weight": 0.001038,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_01_sma_cross",
-      "oos_sharpe": 0.0412,
-      "win_rate_pct": 52.3,
-      "trending_weight": 0.0,
-      "choppy_weight": 0.001095,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_09_ema_cross",
-      "oos_sharpe": 0.0409,
-      "win_rate_pct": 52.0,
-      "trending_weight": 0.0,
-      "choppy_weight": 0.000249,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_10_ema_ribbon",
-      "oos_sharpe": 0.0397,
-      "win_rate_pct": 51.6,
-      "trending_weight": 9.7e-05,
-      "choppy_weight": 0.000762,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_16_gap_fade",
-      "oos_sharpe": 0.0374,
-      "win_rate_pct": 51.8,
-      "trending_weight": 0.002619,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_08_rsi_momentum",
-      "oos_sharpe": 0.0372,
-      "win_rate_pct": 52.0,
-      "trending_weight": 0.001814,
-      "choppy_weight": 0.001263,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_11_macd_surge",
-      "oos_sharpe": 0.0249,
-      "win_rate_pct": 51.3,
-      "trending_weight": 0.000607,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_20_neural_net_ml",
-      "oos_sharpe": 0.0226,
-      "win_rate_pct": 51.2,
-      "trending_weight": 7.8e-05,
-      "choppy_weight": 7.6e-05,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_14_keltner_squeeze",
-      "oos_sharpe": 0.0167,
-      "win_rate_pct": 50.4,
-      "trending_weight": 2.4e-05,
-      "choppy_weight": 2.9e-05,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_05_donchian_channel",
-      "oos_sharpe": 0.0071,
-      "win_rate_pct": 50.3,
-      "trending_weight": 0.000855,
-      "choppy_weight": 0.00042,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_13_obv_trend",
-      "oos_sharpe": 0.0014,
-      "win_rate_pct": 50.9,
-      "trending_weight": 0.0,
-      "choppy_weight": 0.000254,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_06_bb_breakout",
-      "oos_sharpe": -0.0054,
-      "win_rate_pct": 48.8,
-      "trending_weight": 0.0,
-      "choppy_weight": 0.001106,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_07_stoch_osc",
-      "oos_sharpe": -0.0069,
-      "win_rate_pct": 49.3,
-      "trending_weight": 0.001168,
-      "choppy_weight": 0.001583,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_15_williams_r",
-      "oos_sharpe": -0.0069,
-      "win_rate_pct": 49.3,
-      "trending_weight": 0.001168,
-      "choppy_weight": 0.001583,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_12_volume_climax",
-      "oos_sharpe": -0.0126,
-      "win_rate_pct": 48.6,
-      "trending_weight": 0.000203,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_02_bollinger_rev",
-      "oos_sharpe": -0.0233,
-      "win_rate_pct": 48.7,
-      "trending_weight": 0.000203,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_03_vwap_reversion",
-      "oos_sharpe": -0.0258,
-      "win_rate_pct": 48.3,
-      "trending_weight": 0.000233,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    },
-    {
-      "algorithm": "algo_04_atr_breakout",
-      "oos_sharpe": -0.0312,
-      "win_rate_pct": 47.2,
-      "trending_weight": 0.000308,
-      "choppy_weight": 0.0,
-      "live_ema_multiplier": 1.0
-    }
-  ]
+  "algo_03_vwap_reversion": {
+    "sharpe": 0.0007,
+    "win_rate": 0.4986,
+    "signals_fired": 3117,
+    "meta_weight": 0.000606
+  },
+  "algo_12_volume_climax": {
+    "sharpe": -0.0033,
+    "win_rate": 0.4888,
+    "signals_fired": 2946,
+    "meta_weight": 0.000181
+  },
+  "algo_07_rsi_oversold": {
+    "sharpe": -0.011,
+    "win_rate": 0.5044,
+    "signals_fired": 904,
+    "meta_weight": -0.00036
+  },
+  "algo_19_grad_boost_ml": {
+    "sharpe": -0.0542,
+    "win_rate": 0.4831,
+    "signals_fired": 1155,
+    "meta_weight": 3.3e-05
+  },
+  "algo_13_high_breakout": {
+    "sharpe": -0.0617,
+    "win_rate": 0.4573,
+    "signals_fired": 503,
+    "meta_weight": 0.000602
+  },
+  "algo_20_neural_net_ml": {
+    "sharpe": -0.0618,
+    "win_rate": 0.4626,
+    "signals_fired": 3571,
+    "meta_weight": -3.7e-05
+  },
+  "algo_11_macd_surge": {
+    "sharpe": -0.0793,
+    "win_rate": 0.434,
+    "signals_fired": 1606,
+    "meta_weight": 0.000271
+  },
+  "algo_18_random_forest_ml": {
+    "sharpe": -0.0858,
+    "win_rate": 0.4819,
+    "signals_fired": 664,
+    "meta_weight": -0.000609
+  },
+  "algo_17_ridge_ml": {
+    "sharpe": -0.095,
+    "win_rate": 0.4597,
+    "signals_fired": 1838,
+    "meta_weight": -0.000565
+  },
+  "algo_02_trend_continuation": {
+    "sharpe": -0.101,
+    "win_rate": 0.4388,
+    "signals_fired": 2566,
+    "meta_weight": 0.000312
+  },
+  "algo_05_bollinger_squeeze": {
+    "sharpe": -0.102,
+    "win_rate": 0.444,
+    "signals_fired": 786,
+    "meta_weight": 0.000164
+  },
+  "algo_01_fast_momentum": {
+    "sharpe": -0.1099,
+    "win_rate": 0.4316,
+    "signals_fired": 2486,
+    "meta_weight": -0.000321
+  },
+  "algo_06_bb_breakout": {
+    "sharpe": -0.1161,
+    "win_rate": 0.4306,
+    "signals_fired": 1052,
+    "meta_weight": -0.000259
+  },
+  "algo_09_ema_cross": {
+    "sharpe": -0.1169,
+    "win_rate": 0.4374,
+    "signals_fired": 2430,
+    "meta_weight": -0.000186
+  },
+  "algo_10_ema_ribbon": {
+    "sharpe": -0.1191,
+    "win_rate": 0.4393,
+    "signals_fired": 2149,
+    "meta_weight": 0.00033
+  },
+  "algo_15_vol_expansion": {
+    "sharpe": -0.1249,
+    "win_rate": 0.4282,
+    "signals_fired": 2076,
+    "meta_weight": -0.000268
+  },
+  "algo_14_shallow_pullback": {
+    "sharpe": -0.141,
+    "win_rate": 0.4303,
+    "signals_fired": 2189,
+    "meta_weight": -1e-06
+  },
+  "algo_08_rsi_momentum": {
+    "sharpe": -0.1439,
+    "win_rate": 0.4208,
+    "signals_fired": 1996,
+    "meta_weight": -2.6e-05
+  },
+  "algo_04_vwap_breakout": {
+    "sharpe": -0.2016,
+    "win_rate": 0.3907,
+    "signals_fired": 686,
+    "meta_weight": -0.000467
+  }
 }
