@@ -1,122 +1,122 @@
 {
-  "algo_12_volume_climax": {
-    "sharpe": 0.0246,
-    "win_rate": 0.4968,
-    "signals_fired": 2939,
-    "meta_weight": 0.00027
-  },
-  "algo_07_rsi_oversold": {
-    "sharpe": -0.0182,
-    "win_rate": 0.51,
-    "signals_fired": 802,
-    "meta_weight": -8.9e-05
+  "algo_16_gap_fade": {
+    "sharpe": 0.0028,
+    "win_rate": 0.5103,
+    "signals_fired": 774,
+    "meta_weight": 0.000428
   },
   "algo_03_vwap_reversion": {
-    "sharpe": -0.0206,
-    "win_rate": 0.4854,
-    "signals_fired": 2876,
-    "meta_weight": 0.000412
+    "sharpe": 0.0007,
+    "win_rate": 0.4986,
+    "signals_fired": 3117,
+    "meta_weight": 0.000606
   },
-  "algo_16_gap_fade": {
-    "sharpe": -0.025,
-    "win_rate": 0.5047,
-    "signals_fired": 737,
-    "meta_weight": -9.6e-05
+  "algo_12_volume_climax": {
+    "sharpe": -0.0033,
+    "win_rate": 0.4888,
+    "signals_fired": 2946,
+    "meta_weight": 0.000181
   },
-  "algo_17_ridge_ml": {
-    "sharpe": -0.0315,
-    "win_rate": 0.4957,
-    "signals_fired": 1959,
-    "meta_weight": 9.8e-05
+  "algo_07_rsi_oversold": {
+    "sharpe": -0.011,
+    "win_rate": 0.5044,
+    "signals_fired": 904,
+    "meta_weight": -0.00036
   },
   "algo_19_grad_boost_ml": {
-    "sharpe": -0.0431,
-    "win_rate": 0.4897,
-    "signals_fired": 1309,
-    "meta_weight": -8.8e-05
-  },
-  "algo_20_neural_net_ml": {
-    "sharpe": -0.0434,
-    "win_rate": 0.4729,
-    "signals_fired": 3631,
-    "meta_weight": 1.8e-05
-  },
-  "algo_11_macd_surge": {
-    "sharpe": -0.0547,
-    "win_rate": 0.4536,
-    "signals_fired": 1583,
-    "meta_weight": 0.00013
-  },
-  "algo_09_ema_cross": {
-    "sharpe": -0.0592,
-    "win_rate": 0.4691,
-    "signals_fired": 2882,
-    "meta_weight": -6e-05
-  },
-  "algo_08_rsi_momentum": {
-    "sharpe": -0.0624,
-    "win_rate": 0.4626,
-    "signals_fired": 2259,
-    "meta_weight": 0.000463
-  },
-  "algo_14_shallow_pullback": {
-    "sharpe": -0.0689,
-    "win_rate": 0.471,
-    "signals_fired": 2590,
-    "meta_weight": 0.0
-  },
-  "algo_10_ema_ribbon": {
-    "sharpe": -0.0767,
-    "win_rate": 0.4638,
-    "signals_fired": 2514,
-    "meta_weight": 0.000208
-  },
-  "algo_02_trend_continuation": {
-    "sharpe": -0.0775,
-    "win_rate": 0.4547,
-    "signals_fired": 2826,
-    "meta_weight": 0.000152
-  },
-  "algo_18_random_forest_ml": {
-    "sharpe": -0.0847,
-    "win_rate": 0.4744,
-    "signals_fired": 664,
-    "meta_weight": -0.00066
-  },
-  "algo_01_fast_momentum": {
-    "sharpe": -0.0975,
-    "win_rate": 0.4378,
-    "signals_fired": 2510,
-    "meta_weight": -0.000132
+    "sharpe": -0.0542,
+    "win_rate": 0.4831,
+    "signals_fired": 1155,
+    "meta_weight": 3.3e-05
   },
   "algo_13_high_breakout": {
-    "sharpe": -0.1039,
-    "win_rate": 0.4435,
-    "signals_fired": 593,
-    "meta_weight": 0.000279
+    "sharpe": -0.0617,
+    "win_rate": 0.4573,
+    "signals_fired": 503,
+    "meta_weight": 0.000602
+  },
+  "algo_20_neural_net_ml": {
+    "sharpe": -0.0618,
+    "win_rate": 0.4626,
+    "signals_fired": 3571,
+    "meta_weight": -3.7e-05
+  },
+  "algo_11_macd_surge": {
+    "sharpe": -0.0793,
+    "win_rate": 0.434,
+    "signals_fired": 1606,
+    "meta_weight": 0.000271
+  },
+  "algo_18_random_forest_ml": {
+    "sharpe": -0.0858,
+    "win_rate": 0.4819,
+    "signals_fired": 664,
+    "meta_weight": -0.000609
+  },
+  "algo_17_ridge_ml": {
+    "sharpe": -0.095,
+    "win_rate": 0.4597,
+    "signals_fired": 1838,
+    "meta_weight": -0.000565
+  },
+  "algo_02_trend_continuation": {
+    "sharpe": -0.101,
+    "win_rate": 0.4388,
+    "signals_fired": 2566,
+    "meta_weight": 0.000312
   },
   "algo_05_bollinger_squeeze": {
-    "sharpe": -0.106,
-    "win_rate": 0.4408,
-    "signals_fired": 785,
-    "meta_weight": 0.000132
+    "sharpe": -0.102,
+    "win_rate": 0.444,
+    "signals_fired": 786,
+    "meta_weight": 0.000164
+  },
+  "algo_01_fast_momentum": {
+    "sharpe": -0.1099,
+    "win_rate": 0.4316,
+    "signals_fired": 2486,
+    "meta_weight": -0.000321
   },
   "algo_06_bb_breakout": {
-    "sharpe": -0.11,
+    "sharpe": -0.1161,
+    "win_rate": 0.4306,
+    "signals_fired": 1052,
+    "meta_weight": -0.000259
+  },
+  "algo_09_ema_cross": {
+    "sharpe": -0.1169,
+    "win_rate": 0.4374,
+    "signals_fired": 2430,
+    "meta_weight": -0.000186
+  },
+  "algo_10_ema_ribbon": {
+    "sharpe": -0.1191,
     "win_rate": 0.4393,
-    "signals_fired": 1161,
-    "meta_weight": -0.000457
+    "signals_fired": 2149,
+    "meta_weight": 0.00033
   },
   "algo_15_vol_expansion": {
-    "sharpe": -0.1334,
-    "win_rate": 0.4251,
-    "signals_fired": 2077,
-    "meta_weight": -0.000484
+    "sharpe": -0.1249,
+    "win_rate": 0.4282,
+    "signals_fired": 2076,
+    "meta_weight": -0.000268
+  },
+  "algo_14_shallow_pullback": {
+    "sharpe": -0.141,
+    "win_rate": 0.4303,
+    "signals_fired": 2189,
+    "meta_weight": -1e-06
+  },
+  "algo_08_rsi_momentum": {
+    "sharpe": -0.1439,
+    "win_rate": 0.4208,
+    "signals_fired": 1996,
+    "meta_weight": -2.6e-05
   },
   "algo_04_vwap_breakout": {
-    "sharpe": -0.1753,
-    "win_rate": 0.4111,
-    "signals_fired": 737,
-    "meta_weight": -0.000529
+    "sharpe": -0.2016,
+    "win_rate": 0.3907,
+    "signals_fired": 686,
+    "meta_weight": -0.000467
   }
 }
