@@ -1,0 +1,10 @@
+# IMPORTANT: pin scikit-learn (and ideally numpy/pandas) to the versions you trained with locally,
+# because ga_ml_models.joblib is a pickle and breaks across scikit-learn versions.
+# Check yours with:  pip show scikit-learn numpy pandas alpaca-py joblib
+# then write them as e.g.  scikit-learn==1.5.2
+alpaca-py
+numpy
+pandas
+scikit-learn
+joblib
+python-dotenv

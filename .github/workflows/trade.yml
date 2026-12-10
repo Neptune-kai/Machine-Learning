@@ -1,0 +1,60 @@
+name: paca-trade
+
+# Runs the GA bot once every 5 minutes during US market hours (Mon-Fri).
+# GitHub cron is in UTC and ignores daylight saving, so the crons cover the union of the
+# EDT (13:30-20:00 UTC) and EST (14:30-21:00 UTC) sessions; the gate step below skips
+# anything outside 9:25-16:00 New York time, and the bot itself checks Alpaca's market clock
+# (so holidays are handled too).
+on:
+  schedule:
+    - cron: "30,35,40,45,50,55 13 * * 1-5"
+    - cron: "*/5 14-20 * * 1-5"
+    - cron: "0 21 * * 1-5"
+  workflow_dispatch:   # lets you run it manually from the Actions tab
+
+# never let two runs trade at the same time
+concurrency:
+  group: paca-trade
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+      ALPACA_BASE_URL: https://paper-api.alpaca.markets   # paper. The bot refuses live endpoints anyway.
+    steps:
+      - name: Market-hours gate (New York time)
+        id: gate
+        run: |
+          H=$(TZ=America/New_York date +%H); M=$(TZ=America/New_York date +%M)
+          T=$((10#$H * 60 + 10#$M))
+          if [ "$T" -ge 565 ] && [ "$T" -le 960 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Outside 9:25-16:00 ET, skipping."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-trade.txt
+
+      - name: Install dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements-trade.txt
+
+      - name: Trade (one pass)
+        if: steps.gate.outputs.run == 'true'
+        run: python paca.py trade --once
