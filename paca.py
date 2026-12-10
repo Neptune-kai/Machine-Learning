@@ -732,6 +732,27 @@ def run_once(tc, champ, ml_bundle, args):
     print(f"[{now:%H:%M:%S}Z] {'PAPER' if IS_PAPER else 'LIVE'} equity ${equity:,.0f} "
           f"({(equity / last_eq - 1) * 100:+.2f}% today) | market {'open' if clock.is_open else 'closed'}")
 
+    # stateless recovery (needed on GitHub Actions, where no files survive between runs):
+    # adopt open positions that THIS bot opened (client_order_id starts with "paca-")
+    if any(sym not in state for sym in positions):
+        try:
+            recent = retry(lambda: tc.get_orders(GetOrdersRequest(
+                status=QueryOrderStatus.CLOSED, limit=500, after=now - timedelta(days=3))), label="order history")
+            mine = {}
+            for o in recent:
+                cid = o.client_order_id or ""
+                if (o.side == OrderSide.BUY and o.filled_at and cid.startswith("paca-")
+                        and o.symbol in positions and o.symbol not in state):
+                    if o.symbol not in mine or o.filled_at > mine[o.symbol].filled_at:
+                        mine[o.symbol] = o
+            for sym, o in mine.items():
+                state[sym] = {"entry_time": o.filled_at.isoformat(),
+                              "entry_price": float(positions[sym].avg_entry_price),
+                              "qty": float(positions[sym].qty), "adopted": True}
+                print(f"  adopted {sym} (opened {o.filled_at:%m-%d %H:%M}Z)")
+        except Exception as e:
+            print(f"  could not recover positions from order history: {e}")
+
     # reconcile: bot-tracked positions that disappeared (stop/TP hit) -> log result
     closed = load_json(LIVE_CLOSED_PATH, [])
     for sym in list(state.keys()):
@@ -819,6 +840,7 @@ def run_once(tc, champ, ml_bundle, args):
         try:
             order = tc.submit_order(MarketOrderRequest(
                 symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY,
+                client_order_id=f"paca-{sym}-{int(time.time())}",
                 order_class=OrderClass.BRACKET,
                 take_profit=TakeProfitRequest(limit_price=round(px * (1 + p["take_profit"]), 2)),
                 stop_loss=StopLossRequest(stop_price=round(px * (1 - p["stop"]), 2))))
@@ -929,6 +951,8 @@ def cmd_trade(args):
             tb = traceback.extract_tb(e.__traceback__)[-1]
             print(f"  (at line {tb.lineno} in {tb.name}; will retry next cycle)" if not args.once else
                   f"  (at line {tb.lineno} in {tb.name})")
+            if args.once:
+                sys.exit(1)
         if args.once:
             break
         sleep = BAR_MIN * 60 - (time.time() % (BAR_MIN * 60)) + 15
